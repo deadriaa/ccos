@@ -1,0 +1,605 @@
+-- CrowOS Ultimate+ — Drag & Drop + Dock + Tiny Window Manager
+-- Save as crowos.lua and run in ComputerCraft
+
+local term = require("term")
+local fs = require("fs")
+local paintutils = require("paintutils")
+local shell = require("shell")
+local colors_api = colors
+local os = os
+
+-- === Paths & Defaults ===
+local rootSettingsDir = "/crowos"
+local settingsFile = rootSettingsDir .. "/settings.txt"
+local desktopDir = "/desktop"
+local dockDir = "/dock"
+local cwd = "/"
+local clipboard = nil
+local showHidden = false
+local desktopOrderFile = rootSettingsDir .. "/desktop_order.txt"
+
+local Settings = {
+  desktop_bg = "black",
+  desktop_icon = "lightGray",
+  dock_bg = "gray",
+  dock_icon = "lightBlue",
+  status_bg = "gray",
+  splash_speed = 0.05,
+  show_hidden = false
+}
+
+local colorMap = {
+  black = colors_api.black, white = colors_api.white, lightGray = colors_api.lightGray,
+  gray = colors_api.gray, red = colors_api.red, orange = colors_api.orange,
+  yellow = colors_api.yellow, green = colors_api.green, blue = colors_api.blue,
+  lightBlue = colors_api.lightBlue, purple = colors_api.purple, pink = colors_api.pink,
+  brown = colors_api.brown, lime = colors_api.lime
+}
+
+local function safeColor(name, fallback) return colorMap[name] or colorMap[fallback] or colors_api.white end
+
+-- === Ensure directories ===
+local function ensureDirs()
+  if not fs.exists(rootSettingsDir) then fs.makeDir(rootSettingsDir) end
+  if not fs.exists(desktopDir) then fs.makeDir(desktopDir) end
+  if not fs.exists(dockDir) then fs.makeDir(dockDir) end
+end
+
+-- === Clear ===
+local function clear()
+  term.setBackgroundColor(colors_api.black)
+  term.clear()
+  term.setCursorPos(1, 1)
+end
+
+-- === Path join & helpers ===
+local function pathJoin(base, name)
+  if base == "/" or base == "" then return "/" .. name end
+  return base .. "/" .. name
+end
+
+local function trim(s) return (s:gsub("^%s*(.-)%s*$", "%1")) end
+
+-- === Settings load/save ===
+local function loadSettings()
+  if not fs.exists(settingsFile) then return end
+  local f = fs.open(settingsFile, "r")
+  if not f then return end
+  for line in f.readAll():gmatch("[^\r\n]+") do
+    local k, v = line:match("^([^=]+)=?(.*)$")
+    if k then
+      k = trim(k); v = trim(v)
+      if v == "true" then v = true
+      elseif v == "false" then v = false
+      elseif tonumber(v) then v = tonumber(v) end
+      Settings[k] = v
+    end
+  end
+  f.close()
+  showHidden = Settings.show_hidden or false
+end
+
+local function saveSettings()
+  local f = fs.open(settingsFile, "w")
+  if not f then return end
+  for k, v in pairs(Settings) do
+    f.writeLine(k .. "=" .. tostring(v))
+  end
+  f.close()
+end
+
+-- === Desktop order persistence ===
+local desktopOrder = {}
+local function loadDesktopOrder()
+  desktopOrder = {}
+  if not fs.exists(desktopOrderFile) then return end
+  local f = fs.open(desktopOrderFile, "r")
+  if not f then return end
+  for line in f.readAll():gmatch("[^\r\n]+") do
+    table.insert(desktopOrder, line)
+  end
+  f.close()
+end
+
+local function saveDesktopOrder()
+  local f = fs.open(desktopOrderFile, "w")
+  if not f then return end
+  for _, name in ipairs(desktopOrder) do f.writeLine(name) end
+  f.close()
+end
+
+-- Ensure order contains current desktop items and in right order
+local function syncDesktopOrder()
+  local items = {}
+  for _, v in ipairs(fs.list(desktopDir)) do table.insert(items, v) end
+  local present = {}
+  for _, v in ipairs(items) do present[v] = true end
+  -- remove missing from desktopOrder
+  local newOrder = {}
+  for _, v in ipairs(desktopOrder) do if present[v] then table.insert(newOrder, v); present[v] = nil end end
+  -- append remaining items in filesystem order
+  for _, v in ipairs(items) do if present[v] then table.insert(newOrder, v); present[v] = nil end end
+  desktopOrder = newOrder
+  saveDesktopOrder()
+end
+
+-- === FS helpers ===
+local function safeList(dir)
+  local ok, res = pcall(fs.list, dir)
+  if not ok or not res then return {} end
+  return res
+end
+
+local function listDirectory(dir)
+  local items = safeList(dir)
+  local filtered = {}
+  for _, item in ipairs(items) do
+    if showHidden or not item:match("^%.") then table.insert(filtered, item) end
+  end
+  table.sort(filtered)
+  return filtered
+end
+
+local function fileSize(path) if not fs.exists(path) then return 0 end return fs.getSize(path) or 0 end
+
+-- === Run/open files ===
+local function runLuaFile(path)
+  local f, err = loadfile(path)
+  if not f then print("Load error: " .. tostring(err)); sleep(1.2); return end
+  local ok, e = pcall(f)
+  if not ok then print("Runtime error: " .. tostring(e)); sleep(1.2) end
+end
+
+local function showTextFile(path)
+  local f = fs.open(path, "r")
+  if not f then print("Unable to open file."); sleep(1); return end
+  clear()
+  print("=== " .. path .. " ===\n")
+  print(f.readAll())
+  f.close()
+  print("\nPress Enter to return")
+  read()
+end
+
+local function openFile(path)
+  if fs.isDir(path) then cwd = path; return end
+  if path:match("%.lua$") then runLuaFile(path)
+  elseif path:match("%.txt$") or path:match("%.md$") then showTextFile(path)
+  else print("Unsupported type."); sleep(1) end
+end
+
+-- === Splash Screen ===
+local function splashScreen()
+  local frames = {
+    "  __//        ",
+    "<(o )___      ",
+    " (  ._>  )    ",
+    "  `----'      "
+  }
+  local w, h = term.getSize()
+  local speed = tonumber(Settings.splash_speed) or 0.05
+  for x = 1, math.max(1, w - 10) do
+    clear()
+    for i, line in ipairs(frames) do
+      term.setCursorPos(x, math.floor(h/2) + i - 2)
+      term.write(line)
+    end
+    sleep(speed)
+  end
+  clear()
+  term.setCursorPos(math.max(1, math.floor(w/2)-8), math.floor(h/2))
+  print("Welcome to CrowOS!")
+  sleep(1.0)
+end
+
+-- === Status bar ===
+local function drawStatusBar(text)
+  local w, _ = term.getSize()
+  term.setCursorPos(1,1)
+  term.setBackgroundColor(safeColor(Settings.status_bg, "gray"))
+  term.setTextColor(colors_api.white)
+  term.clearLine()
+  term.setCursorPos(2,1)
+  term.write(text)
+  local right = "Hidden: " .. tostring(showHidden)
+  term.setCursorPos(w - #right - 1, 1)
+  term.write(right)
+  term.setBackgroundColor(colors_api.black)
+  term.setTextColor(colors_api.white)
+end
+
+-- === Desktop + Icon rendering + pick-and-place ===
+local iconW, iconH = 9, 4
+local cols = 6
+local pick = nil -- {name=index, nameStr}
+local function drawDesktop(order)
+  local w, h = term.getSize()
+  term.setBackgroundColor(safeColor(Settings.desktop_bg, "black"))
+  term.clear()
+  drawStatusBar(" CrowOS Desktop - /desktop ")
+  -- icons (use provided order list)
+  local xStart, yStart = 3, 3
+  local gapX, gapY = iconW + 2, iconH + 2
+  for i, item in ipairs(order) do
+    local idx = i-1
+    local row = math.floor(idx / cols)
+    local col = idx - row * cols
+    local x = xStart + col * gapX
+    local y = yStart + row * gapY
+    local bg = safeColor(Settings.desktop_icon, "lightGray")
+    -- highlight if picked
+    if pick and pick.nameStr == item then
+      bg = safeColor("yellow", "yellow")
+    end
+    paintutils.drawFilledBox(x, y, x + iconW - 1, y + iconH - 1, bg)
+    term.setTextColor(colors_api.black)
+    term.setCursorPos(x + 1, y + iconH)
+    local label = item:sub(1, iconW - 1)
+    term.write(label)
+  end
+  term.setBackgroundColor(safeColor(Settings.dock_bg, "gray"))
+  -- draw dock background at bottom
+  local dockH = 4
+  paintutils.drawFilledBox(1, h - dockH + 1, w, h, safeColor(Settings.dock_bg, "gray"))
+  term.setBackgroundColor(colors_api.black)
+  term.setTextColor(colors_api.white)
+end
+
+-- find icon at coords (desktop)
+local function iconAt(x, y, order)
+  local xStart, yStart = 3, 3
+  local gapX, gapY = iconW + 2, iconH + 2
+  for i, item in ipairs(order) do
+    local idx = i-1
+    local row = math.floor(idx / cols)
+    local col = idx - row * cols
+    local ix = xStart + col * gapX
+    local iy = yStart + row * gapY
+    if x >= ix and x <= ix + iconW - 1 and y >= iy and y <= iy + iconH - 1 then
+      return item, pathJoin(desktopDir, item), i
+    end
+  end
+  return nil, nil, nil
+end
+
+-- desktop context menu (right-click)
+local function desktopContextMenu(x, y, itemName, fullPath)
+  local menu = {"Open", "Rename", "Delete", "Cancel"}
+  local w, h = term.getSize()
+  local mw = 14
+  local mh = #menu
+  local mx = math.min(x, w - mw)
+  local my = math.min(y, h - mh)
+  paintutils.drawFilledBox(mx, my, mx + mw, my + mh, colors_api.gray)
+  term.setTextColor(colors_api.white)
+  for i, v in ipairs(menu) do
+    term.setCursorPos(mx+1, my + i - 1)
+    term.write(v)
+  end
+  while true do
+    local ev, button, cx, cy = os.pullEvent("mouse_click")
+    if ev == "mouse_click" then
+      if cx >= mx and cx <= mx+mw and cy >= my and cy <= my+mh then
+        local sel = menu[cy - my + 1]
+        if sel == "Open" then openFile(fullPath)
+        elseif sel == "Rename" then
+          term.setCursorPos(1, term.getSize())
+          write("Rename to: ")
+          local new = read()
+          if new and new ~= "" then
+            local newPath = pathJoin(desktopDir, new)
+            if fs.exists(newPath) then print("Target exists."); sleep(0.8)
+            else fs.move(fullPath, newPath); -- update order
+              for i,v in ipairs(desktopOrder) do if v == itemName then desktopOrder[i] = new; break end end
+              saveDesktopOrder()
+            end
+          end
+        elseif sel == "Delete" then
+          term.setCursorPos(1, term.getSize())
+          write("Delete? y/n: ")
+          if read() == "y" then fs.delete(fullPath); -- remove from order
+            for i,v in ipairs(desktopOrder) do if v == itemName then table.remove(desktopOrder, i); break end end
+            saveDesktopOrder(); print("Deleted."); sleep(0.8)
+          end
+        end
+        break
+      else
+        break
+      end
+    end
+  end
+end
+
+-- === Dock rendering & click ===
+local dockIconW, dockIconH = 6, 3
+local function drawDock(order)
+  local w, h = term.getSize()
+  local dockH = 4
+  term.setBackgroundColor(safeColor(Settings.dock_bg, "gray"))
+  paintutils.drawFilledBox(1, h - dockH + 1, w, h, safeColor(Settings.dock_bg, "gray"))
+  local items = order
+  local gap = dockIconW + 2
+  local xStart = 3
+  for i, item in ipairs(items) do
+    local x = xStart + (i-1) * gap
+    local y = h - dockH + 1
+    paintutils.drawFilledBox(x, y, x + dockIconW -1, y + dockIconH -1, safeColor(Settings.dock_icon, "lightBlue"))
+    term.setCursorPos(x+1, y + dockIconH)
+    term.setTextColor(colors_api.black)
+    term.write(item:sub(1, dockIconW - 1))
+  end
+  term.setBackgroundColor(colors_api.black)
+  term.setTextColor(colors_api.white)
+end
+
+local function dockAt(x, y, order)
+  local w, h = term.getSize()
+  local dockH = 4
+  local xStart = 3
+  local gap = dockIconW + 2
+  for i, item in ipairs(order) do
+    local ix = xStart + (i-1) * gap
+    local iy = h - dockH + 1
+    if x >= ix and x <= ix + dockIconW -1 and y >= iy and y <= iy + dockIconH -1 then
+      return item, pathJoin(dockDir, item), i
+    end
+  end
+  return nil, nil, nil
+end
+
+-- === Simple Window manager (single active window) ===
+-- A window struct: {x,y,w,h,title,drawFunc,closed}
+local activeWindow = nil
+local function createWindow(title, w, h, x, y, drawFunc)
+  local win = {x = x or 6, y = y or 4, w = w or 50, h = h or 16, title = title or "Window", draw = drawFunc, dragging = false}
+  activeWindow = win
+  -- draw frame
+  local function render()
+    -- background
+    paintutils.drawFilledBox(win.x, win.y, win.x + win.w, win.y + win.h, colors_api.white)
+    -- titlebar
+    paintutils.drawFilledBox(win.x, win.y, win.x + win.w, win.y + 1, colors_api.gray)
+    term.setCursorPos(win.x + 2, win.y)
+    term.setTextColor(colors_api.white)
+    term.write(" " .. win.title .. " ")
+    -- close button
+    term.setCursorPos(win.x + win.w - 2, win.y)
+    term.write("X")
+    -- inner background
+    paintutils.drawFilledBox(win.x + 1, win.y + 2, win.x + win.w -1, win.y + win.h -1, colors_api.black)
+    term.setTextColor(colors_api.white)
+  end
+  -- interactive loop for window (handles dragging titlebar and resizing via 'r' key)
+  while activeWindow == win and not win.closed do
+    clear()
+    -- redraw desktop behind window for context
+    syncDesktopOrder()
+    drawDesktop(desktopOrder)
+    drawDock(safeList(dockDir))
+    render()
+    -- call child draw function with a small API for drawing inside window
+    local function winAPI()
+      local API = {}
+      function API.setCursor(rx, ry)
+        term.setCursorPos(win.x + rx, win.y + 1 + ry)
+      end
+      function API.write(text) term.write(text) end
+      function API.readLine(prompt)
+        API.setCursor(1, win.h - 2)
+        term.setCursorPos(win.x + 1, win.y + win.h -2)
+        write(prompt or "")
+        return read()
+      end
+      function API.close() win.closed = true end
+      return API
+    end
+    -- let app draw inside; apps should not block forever
+    pcall(win.draw, winAPI())
+    -- wait for an event targeted at the window (mouse_click/mouse_up/char)
+    local ev, btn, x, y = os.pullEvent("mouse_click")
+    if ev == "mouse_click" then
+      -- check titlebar click for drag or close
+      if x >= win.x and x <= win.x + win.w and y == win.y then
+        -- clicked titlebar
+        if x >= win.x + win.w - 2 then
+          -- close
+          win.closed = true
+          break
+        else
+          -- drag: wait for next click to place
+          term.setCursorPos(1, term.getSize())
+          write("Drag mode: click destination top-left for window: ")
+          local _, _, nx, ny = os.pullEvent("mouse_click")
+          -- compute new pos keeping size
+          win.x = math.max(1, math.min(nx, term.getSize()) )
+          win.y = math.max(2, ny)
+        end
+      else
+        -- click inside window content?
+        if x >= win.x + 1 and x <= win.x + win.w -1 and y >= win.y + 2 and y <= win.y + win.h -1 then
+          -- pass click coordinates relative to window to draw func if it supports
+          -- we will call draw again and let drawFunc query user via API
+        end
+      end
+    end
+    -- simple keyboard-driven resize: press 'r' in the terminal *outside* of this loop isn't possible;
+    -- so provide resize via right-click on bottom-right corner (BR)
+    local brx, bry = win.x + win.w, win.y + win.h
+    -- check if clicked bottom-right (we already consumed one mouse_click though) - so allow resizing by right-click event
+    -- wait short time for right click/other
+    local ok, e, b2, x2, y2 = pcall(os.pullEvent, "mouse_click")
+    if ok and e == "mouse_click" then
+      if x2 == brx and y2 == bry then
+        term.setCursorPos(1, term.getSize())
+        write("New width: ")
+        local nw = tonumber(read()) or win.w
+        write("New height: ")
+        local nh = tonumber(read()) or win.h
+        win.w = math.max(10, nw); win.h = math.max(6, nh)
+      end
+    end
+  end
+  activeWindow = nil
+end
+
+-- === File Explorer as windowed app ===
+local function explorerApp(API)
+  -- API: setCursor(x,y), write, readLine(prompt), close
+  -- We'll implement a simple in-window explorer (list & simple actions)
+  local cur = cwd
+  local function list(dir) return listDirectory(dir) end
+  local done = false
+  while not done do
+    -- render minimal listing inside window
+    API.setCursor(1,1)
+    API.write("Explorer: " .. cur)
+    local items = list(cur)
+    for i=1, math.min(#items, 10) do
+      API.setCursor(1, 1 + i)
+      API.write(string.format("%d) %s", i, items[i]))
+    end
+    API.setCursor(1, 13)
+    API.write("o<num> open  b back  q quit")
+    local cmd = API.readLine("cmd: ")
+    if cmd == "q" then done = true
+    elseif cmd == "b" then cur = "/" -- simple parent behavior
+    elseif cmd:match("^o%d+") then
+      local idx = tonumber(cmd:sub(2))
+      if items[idx] then
+        local p = pathJoin(cur, items[idx])
+        if fs.isDir(p) then cur = p else openFile(p) end
+      end
+    end
+  end
+end
+
+-- === Settings as windowed app ===
+local function settingsApp(API)
+  while true do
+    API.setCursor(1,1); API.write("Settings (windowed)\n")
+    API.setCursor(1,2); API.write("1) Toggle hidden: " .. tostring(showHidden))
+    API.setCursor(1,3); API.write("2) Desktop bg: " .. tostring(Settings.desktop_bg))
+    API.setCursor(1,4); API.write("3) Icon color: " .. tostring(Settings.desktop_icon))
+    API.setCursor(1,5); API.write("4) Dock bg: " .. tostring(Settings.dock_bg))
+    API.setCursor(1,6); API.write("5) Dock icon: " .. tostring(Settings.dock_icon))
+    API.setCursor(1,7); API.write("6) Status bg: " .. tostring(Settings.status_bg))
+    API.setCursor(1,8); API.write("s) Save  q) Back")
+    local c = API.readLine("choice: ")
+    if c == "1" then showHidden = not showHidden; Settings.show_hidden = showHidden
+    elseif c == "2" then write("Enter color name: "); local v = read(); if colorMap[v] then Settings.desktop_bg = v else print("Unknown") end
+    elseif c == "3" then write("Enter icon color: "); local v = read(); if colorMap[v] then Settings.desktop_icon = v else print("Unknown") end
+    elseif c == "4" then write("Enter dock bg color: "); local v = read(); if colorMap[v] then Settings.dock_bg = v else print("Unknown") end
+    elseif c == "5" then write("Enter dock icon color: "); local v = read(); if colorMap[v] then Settings.dock_icon = v else print("Unknown") end
+    elseif c == "6" then write("Enter status bg color: "); local v = read(); if colorMap[v] then Settings.status_bg = v else print("Unknown") end
+    elseif c == "s" then saveSettings(); print("Saved."); sleep(0.6)
+    elseif c == "q" then break
+    end
+  end
+end
+
+-- === Top-left menu button ===
+local function topLeftMenu(mx, my)
+  local menu = {"File Explorer", "Settings", "Exit", "Cancel"}
+  local w, h = 18, #menu
+  paintutils.drawFilledBox(mx, my, mx + w, my + h, colors_api.gray)
+  term.setTextColor(colors_api.white)
+  for i, v in ipairs(menu) do
+    term.setCursorPos(mx+1, my + i - 1)
+    term.write(v)
+  end
+  while true do
+    local ev, btn, cx, cy = os.pullEvent("mouse_click")
+    if ev == "mouse_click" then
+      if cx >= mx and cx <= mx+w and cy >= my and cy <= my+h then
+        local sel = menu[cy - my + 1]
+        if sel == "File Explorer" then createWindow("Explorer", 50, 14, 8, 4, explorerApp); break
+        elseif sel == "Settings" then createWindow("Settings", 44, 10, 10, 6, settingsApp); break
+        elseif sel == "Exit" then clear(); print("Exiting..."); sleep(0.6); os.exit()
+        else break end
+      else break end
+    end
+  end
+end
+
+-- === Desktop main loop with drag & drop and dock ===
+local function desktopLoop()
+  while true do
+    -- refresh order
+    loadDesktopOrder()
+    syncDesktopOrder()
+    local dockItems = safeList(dockDir)
+    drawDesktop(desktopOrder)
+    drawDock(dockItems)
+    -- instructions
+    term.setCursorPos(1, term.getSize())
+    term.clearLine()
+    term.write("Click icon to pick/place. Right-click icon for options. Click top-left (x<=10,y==1) for menu.")
+    local ev, button, x, y = os.pullEvent("mouse_click")
+    if ev == "mouse_click" then
+      -- top-left menu area (status bar)
+      if x <= 10 and y == 1 then
+        topLeftMenu(1, 2)
+      else
+        -- check dock click first
+        local diName, diPath, diIdx = dockAt(x, y, dockItems)
+        if diName and button == 1 then
+          -- launch dock app: if file is .lua run, else if folder open? We'll try running/editing
+          local full = pathJoin(dockDir, diName)
+          if fs.exists(full) then
+            if fs.isDir(full) then
+              -- ignore
+            else
+              if diName:match("%.lua$") then runLuaFile(full) end
+            end
+          end
+        else
+          -- desktop area interactions
+          local name, fullPath, idx = iconAt(x, y, desktopOrder)
+          if button == 1 then -- left click -> pick/place or open
+            if pick == nil and name then
+              -- pick up
+              pick = {index = idx, nameStr = name}
+            elseif pick and name == pick.nameStr then
+              -- clicked same icon -> open it
+              openFile(fullPath)
+              pick = nil
+            elseif pick and name and name ~= pick.nameStr then
+              -- place before this icon (insert at this idx)
+              -- remove old index
+              local item = pick.nameStr
+              local oldIdx = nil
+              for i,v in ipairs(desktopOrder) do if v == item then oldIdx = i; break end end
+              if oldIdx then table.remove(desktopOrder, oldIdx) end
+              local insertAt = idx
+              table.insert(desktopOrder, insertAt, item)
+              saveDesktopOrder()
+              pick = nil
+            elseif pick and not name then
+              -- clicked empty area -> move to end or compute drop slot by coordinates
+              local items = desktopOrder
+              local targetIdx = #items + 1
+              local item = pick.nameStr
+              for i,v in ipairs(items) do if v == item then table.remove(items, i); break end end
+              table.insert(items, targetIdx, item)
+              desktopOrder = items
+              saveDesktopOrder()
+              pick = nil
+            elseif not pick and not name then
+              -- clicked empty desktop -> nothing
+            end
+          elseif button == 2 then -- right-click -> context menu
+            if name then desktopContextMenu(x, y, name, fullPath) end
+          end
+        end
+      end
+    end
+  end
+end
+
+-- === Boot ===
+ensureDirs()
+loadSettings()
+loadDesktopOrder()
+syncDesktopOrder()
+splashScreen()
+desktopLoop()
